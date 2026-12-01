@@ -1,4 +1,4 @@
-const FRONTEND_APP_VERSION = 20;
+const FRONTEND_APP_VERSION = 21;
 const IS_GITHUB_PAGES =
   window.location.protocol === "https:" || window.location.hostname.endsWith("github.io");
 const IS_REMOTE_CLIENT =
@@ -180,7 +180,7 @@ async function loadState(preserveDate = false) {
       url += `?due_soon_days=${encodeURIComponent(state.dueSoonDays)}`;
     }
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), IS_GITHUB_PAGES ? 2500 : 30000);
+    const timer = setTimeout(() => ctrl.abort(), IS_GITHUB_PAGES ? 8000 : 30000);
     const res = await apiFetch(url, { signal: ctrl.signal });
     clearTimeout(timer);
     const data = await res.json();
@@ -189,6 +189,10 @@ async function loadState(preserveDate = false) {
     state.staticMode = false;
     state.needsCredentials = Boolean(data.needs_credentials);
     const serverVer = Number(data.app_version || 0);
+    if (IS_GITHUB_PAGES && serverVer >= FRONTEND_APP_VERSION) {
+      window.location.replace(`http://127.0.0.1:5055/?v=${FRONTEND_APP_VERSION}${window.location.hash || ""}`);
+      return;
+    }
     const dlBtn = document.getElementById("btnDownloadHelper");
     if (dlBtn) {
       dlBtn.style.display = "inline-flex";
@@ -328,15 +332,30 @@ function renderAll() {
 function renderBomScanBanner() {
   const bar = document.getElementById("bomScanStatusBanner");
   if (!bar) return;
-  if (state.selectedMilestone !== "missing_bom" || state.staticMode) {
+  if (state.selectedMilestone !== "missing_bom") {
     bar.classList.add("hidden");
     return;
   }
   bar.classList.remove("hidden");
+
+  if (state.staticMode) {
+    bar.style.background = "#fffbeb";
+    bar.style.borderColor = "#fde68a";
+    bar.style.color = "#92400e";
+    bar.innerHTML = `
+      <div>
+        <strong>&#x26A0; Local Helper Not Connected on This PC:</strong> Viewing shared web snapshot. To scan <strong>this computer's own Microsoft Outlook</strong> for BOM emails, run <strong>Update-Scoville-PC.bat</strong> or open <code>http://127.0.0.1:5055</code> on this PC.
+      </div>
+      <a href="./Update-Scoville-PC.bat" download="Update-Scoville-PC.bat" class="btn btn-xs btn-primary">&#x26A1; Connect This PC (.bat)</a>
+    `;
+    return;
+  }
+
   const info = state.bomScanInfo || {};
+  const acctLabel = info.primary_account || state.effectiveSender || "Local Outlook";
   const storesText = Array.isArray(info.stores) && info.stores.length
     ? info.stores.map(esc).join(", ")
-    : "Local Outlook";
+    : esc(acctLabel);
   const totalLots = info.total_seen_lots ?? (state.evaluation?.summary?.missing_bom_verified_count || 0);
 
   if (info.ok === false) {
@@ -345,10 +364,10 @@ function renderBomScanBanner() {
     bar.style.color = "#991b1b";
     bar.innerHTML = `
       <div>
-        <strong>&#x26A0; Outlook BOM Reader Warning:</strong> ${esc(info.error || "Could not read local Classic Outlook.")}
-        <div style="font-size:12px;color:#b91c1c;margin-top:2px;">Auto-send is paused while Outlook cannot be read so false alerts are never sent. (${totalLots} verified BOM lots saved on this PC.)</div>
+        <strong>&#x26A0; Outlook BOM Reader Warning (This PC):</strong> ${esc(info.error || "Could not read local Classic Outlook.")}
+        <div style="font-size:12px;color:#b91c1c;margin-top:2px;">Auto-send is paused while this PC's Outlook cannot be read so false alerts are never sent.</div>
       </div>
-      <button type="button" class="btn btn-xs btn-outline" id="btnBannerRescanBom">&#x21bb; Re-check Outlook BOMs</button>
+      <button type="button" class="btn btn-xs btn-outline" id="btnBannerRescanBom">&#x21bb; Re-check This PC's Outlook</button>
     `;
   } else if (info.ok === true) {
     bar.style.background = "#f0fdf4";
@@ -356,9 +375,9 @@ function renderBomScanBanner() {
     bar.style.color = "#166534";
     bar.innerHTML = `
       <div>
-        <strong>&#x2713; Outlook BOM Reader Active:</strong> Read <strong>${info.scanned_messages || 0}</strong> BOM email(s) across <strong>${storesText}</strong> &middot; <strong>${totalLots}</strong> verified Job+Lot BOMs recorded${info.checked_at ? ` <span style="color:#15803d;">(checked ${esc(info.checked_at.replace("T", " "))})</span>` : ""}.
+        <strong>&#x2713; Scanning This PC's Local Outlook (${esc(acctLabel)}):</strong> Read <strong>${info.scanned_messages || 0}</strong> BOM email(s) across <strong>${storesText}</strong> &middot; <strong>${totalLots}</strong> verified Job+Lot BOMs on this PC${info.checked_at ? ` <span style="color:#15803d;">(${esc(info.checked_at.replace("T", " "))})</span>` : ""}.
       </div>
-      <button type="button" class="btn btn-xs btn-outline" id="btnBannerRescanBom">&#x21bb; Re-check Outlook BOMs</button>
+      <button type="button" class="btn btn-xs btn-outline" id="btnBannerRescanBom">&#x21bb; Re-check This PC's Outlook</button>
     `;
   } else {
     bar.style.background = "#f8fafc";
@@ -366,9 +385,9 @@ function renderBomScanBanner() {
     bar.style.color = "#334155";
     bar.innerHTML = `
       <div>
-        <strong>Outlook BOM Reader Ready:</strong> <strong>${totalLots}</strong> verified Job+Lot BOMs saved in database. Click <strong>Re-check Outlook BOMs</strong> or <strong>Sync Scoville Now</strong> to scan all Outlook folders live.
+        <strong>This PC's Local Outlook (${esc(acctLabel)}):</strong> <strong>${totalLots}</strong> verified Job+Lot BOMs saved on this PC. Click <strong>Re-check This PC's Outlook</strong> to scan live folders now.
       </div>
-      <button type="button" class="btn btn-xs btn-outline" id="btnBannerRescanBom">&#x21bb; Re-check Outlook BOMs</button>
+      <button type="button" class="btn btn-xs btn-outline" id="btnBannerRescanBom">&#x21bb; Re-check This PC's Outlook</button>
     `;
   }
   document.getElementById("btnBannerRescanBom")?.addEventListener("click", rescanBomMailbox);

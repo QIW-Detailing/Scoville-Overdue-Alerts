@@ -11,7 +11,6 @@ import webbrowser
 from datetime import date, datetime
 from email.message import EmailMessage
 from flask import Flask, Response, jsonify, render_template, request
-import requests
 
 import bom_scanner
 import db
@@ -110,46 +109,7 @@ def _handle_cors_preflight():
     return None
 
 
-APP_VERSION = 20
-
-
-def _sync_shared_bom_keys_from_snapshot() -> int:
-    """Merges verified Detailing Mailbox BOM keys from local & published snapshot.json as an extra safety net."""
-    seen_keys: set[str] = set()
-    snap_path = os.path.join(RESOURCE_DIR, "snapshot.json")
-    if os.path.isfile(snap_path):
-        try:
-            with open(snap_path, "r", encoding="utf-8") as f:
-                local_snap = json.load(f)
-            seen_keys.update(local_snap.get("bom_seen_keys") or [])
-        except Exception:
-            pass
-
-    try:
-        resp = requests.get(
-            f"https://qiw-detailing.github.io/Scoville-Overdue-Alerts/snapshot.json?t={int(time.time())}",
-            timeout=4,
-        )
-        if resp.ok:
-            remote_snap = resp.json()
-            seen_keys.update(remote_snap.get("bom_seen_keys") or [])
-    except Exception:
-        pass
-
-    entries: list[dict] = []
-    for raw_key in seen_keys:
-        if isinstance(raw_key, str) and ":" in raw_key:
-            j_num, l_num = raw_key.split(":", 1)
-            entries.append(
-                {
-                    "job_number": j_num.strip(),
-                    "lot_number": l_num.strip(),
-                    "subject": "Synced from Detailing Mailbox snapshot",
-                    "sender": "Detailing Mailbox",
-                    "source": "shared_snapshot",
-                }
-            )
-    return db.upsert_bom_seen_entries(entries) if entries else 0
+APP_VERSION = 21
 
 
 @app.after_request
@@ -177,10 +137,6 @@ def perform_scoville_sync() -> tuple[str, dict, list[dict]]:
         bom_since = settings.get("bom_since_date") or "2026-11-25T09:41:00"
         try:
             bom_scanner.scan_outlook_bom_emails(since_iso=bom_since)
-        except Exception:
-            pass
-        try:
-            _sync_shared_bom_keys_from_snapshot()
         except Exception:
             pass
         cache_payload = fetch_scoville_data(
@@ -232,7 +188,7 @@ def _build_current_evaluation(
     bom_seen_map = db.get_bom_seen_map()
     sync_error = None
 
-    # On a fresh colleague PC install (before their first sync), warm-seed cache from bundled snapshot.json
+    # On a fresh colleague PC install (before their first sync), warm-seed schedule items ONLY (never BOM emails — BOM emails always come strictly from THIS PC's own local Outlook!)
     if not raw_items and not synced_at:
         snap_path = os.path.join(RESOURCE_DIR, "snapshot.json")
         if os.path.isfile(snap_path):
@@ -244,9 +200,6 @@ def _build_current_evaluation(
                     zero_items = snap_data.get("zero_value_items") or []
                     zero_scanned = int(snap_data.get("zero_value_scanned") or 0)
                     tekla_recent = snap_data.get("tekla_recent_items") or []
-                    for sk in snap_data.get("bom_seen_keys") or []:
-                        if sk not in bom_seen_map:
-                            bom_seen_map[sk] = {"source": "snapshot"}
                     synced_at = snap_data.get("synced_at")
             except Exception:
                 pass
@@ -854,14 +807,10 @@ def api_eml():
 
 @app.route("/api/bom/scan", methods=["POST"])
 def api_bom_scan():
-    """Re-scans Detailing Mailbox & local Outlook for BOM emails without requiring a full Scoville scrape."""
+    """Re-scans THIS PC's local Outlook for BOM emails without requiring a full Scoville scrape."""
     payload = request.get_json(silent=True) or {}
     settings = db.get_settings()
     scan_res = bom_scanner.scan_outlook_bom_emails(since_iso=settings.get("bom_since_date") or "2026-11-25T09:41:00")
-    try:
-        _sync_shared_bom_keys_from_snapshot()
-    except Exception:
-        pass
     synced_at, cache_payload = db.get_sync_cache()
     directory = db.get_directory()
     write_public_snapshot(synced_at, cache_payload, directory)
@@ -905,6 +854,14 @@ def api_bom_mark_sent():
 
 
 def start_background_scheduler() -> None:
+    def _initial_local_outlook_scan() -> None:
+        try:
+            s = db.get_settings()
+            bom_scanner.scan_outlook_bom_emails(since_iso=s.get("bom_since_date") or "2026-11-25T09:41:00")
+        except Exception:
+            pass
+
+    threading.Thread(target=_initial_local_outlook_scan, daemon=True, name="InitialLocalBomScan").start()
     t = threading.Thread(target=_scheduler_loop, daemon=True, name="ScovilleAutoMailer")
     t.start()
 

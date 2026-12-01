@@ -75,6 +75,7 @@ def extract_job_lot_pairs(
 _last_bom_scan_info: dict = {
     "ok": None,
     "checked_at": None,
+    "primary_account": "",
     "stores": [],
     "mailbox_found": False,
     "scanned_messages": 0,
@@ -166,8 +167,21 @@ if (-not $ol) {
 
 $ns = $ol.GetNamespace('MAPI')
 if (-not $ns) {
-    Write-Result @{ ok = $false; error = 'Outlook MAPI namespace unavailable.'; stores = @(); mailbox_found = $false; messages = @() }
+    Write-Result @{ ok = $false; error = 'Outlook MAPI namespace unavailable.'; primary_account = ''; stores = @(); mailbox_found = $false; messages = @() }
     exit 0
+}
+
+$primaryAccount = ''
+try {
+    if ($ns.Accounts -and $ns.Accounts.Count -gt 0) {
+        $primaryAccount = [string]$ns.Accounts.Item(1).SmtpAddress
+    }
+} catch {}
+if (-not $primaryAccount) {
+    try {
+        $exUser = $ns.CurrentUser.AddressEntry.GetExchangeUser()
+        if ($exUser) { $primaryAccount = [string]$exUser.PrimarySmtpAddress }
+    } catch {}
 }
 
 $results = New-Object System.Collections.Generic.List[object]
@@ -384,6 +398,7 @@ if (-not $detFound) {
 
 Write-Result @{
     ok = $true
+    primary_account = $primaryAccount
     stores = $storeSummaries
     mailbox_found = $detFound
     messages = $results
@@ -463,6 +478,7 @@ Write-Result @{
         res = {
             "ok": True,
             "error": "",
+            "primary_account": data.get("primary_account") or "",
             "stores": stores,
             "mailbox_found": bool(data.get("mailbox_found") or len(to_upsert) > 0),
             "scanned_messages": len(messages),

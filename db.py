@@ -154,6 +154,8 @@ def init_db() -> None:
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('outlook_send_on_behalf', 'false')")
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('from_email', '\"\"')")
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('_migrated_local_outlook', 'true')")
+        # Strictly isolate BOM records to THIS PC's own local Outlook (purge any snapshot-sourced entries)
+        conn.execute("DELETE FROM bom_seen WHERE source IN ('shared_snapshot', 'snapshot')")
         conn.commit()
 
 
