@@ -11,6 +11,7 @@ import webbrowser
 from datetime import date, datetime
 from email.message import EmailMessage
 from flask import Flask, Response, jsonify, render_template, request
+import requests
 
 import bom_scanner
 import db
@@ -109,7 +110,46 @@ def _handle_cors_preflight():
     return None
 
 
-APP_VERSION = 18
+APP_VERSION = 19
+
+
+def _sync_shared_bom_keys_from_snapshot() -> int:
+    """Merges verified Detailing Mailbox BOM keys from local & published snapshot.json as an extra safety net."""
+    seen_keys: set[str] = set()
+    snap_path = os.path.join(RESOURCE_DIR, "snapshot.json")
+    if os.path.isfile(snap_path):
+        try:
+            with open(snap_path, "r", encoding="utf-8") as f:
+                local_snap = json.load(f)
+            seen_keys.update(local_snap.get("bom_seen_keys") or [])
+        except Exception:
+            pass
+
+    try:
+        resp = requests.get(
+            f"https://qiw-detailing.github.io/Scoville-Overdue-Alerts/snapshot.json?t={int(time.time())}",
+            timeout=4,
+        )
+        if resp.ok:
+            remote_snap = resp.json()
+            seen_keys.update(remote_snap.get("bom_seen_keys") or [])
+    except Exception:
+        pass
+
+    entries: list[dict] = []
+    for raw_key in seen_keys:
+        if isinstance(raw_key, str) and ":" in raw_key:
+            j_num, l_num = raw_key.split(":", 1)
+            entries.append(
+                {
+                    "job_number": j_num.strip(),
+                    "lot_number": l_num.strip(),
+                    "subject": "Synced from Detailing Mailbox snapshot",
+                    "sender": "Detailing Mailbox",
+                    "source": "shared_snapshot",
+                }
+            )
+    return db.upsert_bom_seen_entries(entries) if entries else 0
 
 
 @app.after_request
@@ -137,6 +177,10 @@ def perform_scoville_sync() -> tuple[str, dict, list[dict]]:
         bom_since = settings.get("bom_since_date") or "2026-11-25T09:41:00"
         try:
             bom_scanner.scan_outlook_bom_emails(since_iso=bom_since)
+        except Exception:
+            pass
+        try:
+            _sync_shared_bom_keys_from_snapshot()
         except Exception:
             pass
         cache_payload = fetch_scoville_data(
@@ -282,6 +326,7 @@ def api_state():
             "directory": directory,
             "settings": settings,
             "effective_sender": resolve_effective_sender(settings),
+            "bom_scan_info": bom_scanner.get_last_bom_scan_info(),
             "logs": db.get_email_logs(limit=50),
         }
     )
@@ -322,6 +367,7 @@ def api_sync():
                 "synced_at": synced_at,
                 "evaluation": evaluation,
                 "directory": directory,
+                "bom_scan_info": bom_scanner.get_last_bom_scan_info(),
             }
         )
     except Exception as exc:
@@ -670,6 +716,10 @@ def _scheduler_loop() -> None:
                 if in_work_hours and has_creds and (now_ts - last_bom_check_ts >= 600):
                     last_bom_check_ts = now_ts
                     _, cache_payload, directory = perform_scoville_sync()
+                    scan_info = bom_scanner.get_last_bom_scan_info()
+                    if not scan_info.get("ok"):
+                        # Safety guard: never auto-send Missing BOM emails if Classic Outlook could not be read!
+                        continue
                     settings = db.get_settings()
                     bom_eval = evaluate_items_and_packets(
                         raw_items=cache_payload.get("items") or [],
@@ -806,6 +856,10 @@ def api_bom_scan():
     payload = request.get_json(silent=True) or {}
     settings = db.get_settings()
     scan_res = bom_scanner.scan_outlook_bom_emails(since_iso=settings.get("bom_since_date") or "2026-11-25T09:41:00")
+    try:
+        _sync_shared_bom_keys_from_snapshot()
+    except Exception:
+        pass
     synced_at, cache_payload = db.get_sync_cache()
     directory = db.get_directory()
     write_public_snapshot(synced_at, cache_payload, directory)
@@ -816,7 +870,14 @@ def api_bom_scan():
         milestone_filter=payload.get("milestone") or None,
         due_soon_days=int(payload.get("due_soon_days") or 7),
     )
-    return jsonify({"ok": True, "scan": scan_res, "evaluation": evaluation})
+    return jsonify(
+        {
+            "ok": True,
+            "scan": scan_res,
+            "bom_scan_info": bom_scanner.get_last_bom_scan_info(),
+            "evaluation": evaluation,
+        }
+    )
 
 
 @app.route("/api/bom/mark-sent", methods=["POST"])

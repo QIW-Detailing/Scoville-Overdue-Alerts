@@ -1,4 +1,4 @@
-const FRONTEND_APP_VERSION = 18;
+const FRONTEND_APP_VERSION = 19;
 const IS_GITHUB_PAGES =
   window.location.protocol === "https:" || window.location.hostname.endsWith("github.io");
 const IS_REMOTE_CLIENT =
@@ -33,6 +33,7 @@ const state = {
     delivery_mode: "outlook_eml",
   },
   effectiveSender: "This PC's Local Outlook",
+  bomScanInfo: null,
   logs: [],
   activeTab: "dashboard",
   activeSubview: "packets",
@@ -211,6 +212,7 @@ async function loadState(preserveDate = false) {
     state.directory = data.directory || [];
     state.settings = data.settings || {};
     state.effectiveSender = data.effective_sender || "Local Outlook Account";
+    state.bomScanInfo = data.bom_scan_info || state.bomScanInfo;
     state.logs = data.logs || [];
 
     if (!preserveDate) {
@@ -296,6 +298,7 @@ async function triggerScovilleSync() {
     state.syncedAt = data.synced_at;
     state.evaluation = data.evaluation;
     state.directory = data.directory;
+    if (data.bom_scan_info) state.bomScanInfo = data.bom_scan_info;
     dot.className = "dot";
     document.getElementById("lastSyncText").textContent = `Last Sync: ${state.syncedAt.replace("T", " ")}`;
     renderAll();
@@ -314,11 +317,61 @@ function renderAll() {
   renderHeaderAndKPIs();
   populateFilterDropdowns();
   renderMilestoneStrip();
+  renderBomScanBanner();
   renderPackets();
   renderItemsTable();
   renderDirectory();
   renderLogs();
   populateSettingsForm();
+}
+
+function renderBomScanBanner() {
+  const bar = document.getElementById("bomScanStatusBanner");
+  if (!bar) return;
+  if (state.selectedMilestone !== "missing_bom" || state.staticMode) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  const info = state.bomScanInfo || {};
+  const storesText = Array.isArray(info.stores) && info.stores.length
+    ? info.stores.map(esc).join(", ")
+    : "Local Outlook";
+  const totalLots = info.total_seen_lots ?? (state.evaluation?.summary?.missing_bom_verified_count || 0);
+
+  if (info.ok === false) {
+    bar.style.background = "#fef2f2";
+    bar.style.borderColor = "#fecaca";
+    bar.style.color = "#991b1b";
+    bar.innerHTML = `
+      <div>
+        <strong>&#x26A0; Outlook BOM Reader Warning:</strong> ${esc(info.error || "Could not read local Classic Outlook.")}
+        <div style="font-size:12px;color:#b91c1c;margin-top:2px;">Auto-send is paused while Outlook cannot be read so false alerts are never sent. (${totalLots} verified BOM lots saved on this PC.)</div>
+      </div>
+      <button type="button" class="btn btn-xs btn-outline" id="btnBannerRescanBom">&#x21bb; Re-check Outlook BOMs</button>
+    `;
+  } else if (info.ok === true) {
+    bar.style.background = "#f0fdf4";
+    bar.style.borderColor = "#bbf7d0";
+    bar.style.color = "#166534";
+    bar.innerHTML = `
+      <div>
+        <strong>&#x2713; Outlook BOM Reader Active:</strong> Read <strong>${info.scanned_messages || 0}</strong> BOM email(s) across <strong>${storesText}</strong> &middot; <strong>${totalLots}</strong> verified Job+Lot BOMs recorded${info.checked_at ? ` <span style="color:#15803d;">(checked ${esc(info.checked_at.replace("T", " "))})</span>` : ""}.
+      </div>
+      <button type="button" class="btn btn-xs btn-outline" id="btnBannerRescanBom">&#x21bb; Re-check Outlook BOMs</button>
+    `;
+  } else {
+    bar.style.background = "#f8fafc";
+    bar.style.borderColor = "#cbd5e1";
+    bar.style.color = "#334155";
+    bar.innerHTML = `
+      <div>
+        <strong>Outlook BOM Reader Ready:</strong> <strong>${totalLots}</strong> verified Job+Lot BOMs saved in database. Click <strong>Re-check Outlook BOMs</strong> or <strong>Sync Scoville Now</strong> to scan all Outlook folders live.
+      </div>
+      <button type="button" class="btn btn-xs btn-outline" id="btnBannerRescanBom">&#x21bb; Re-check Outlook BOMs</button>
+    `;
+  }
+  document.getElementById("btnBannerRescanBom")?.addEventListener("click", rescanBomMailbox);
 }
 
 function renderHeaderAndKPIs() {
@@ -686,7 +739,7 @@ function renderPackets() {
 
 async function rescanBomMailbox() {
   try {
-    toast("Scanning Detailing Mailbox in Outlook...", "info");
+    toast("Scanning Outlook mailboxes & folders for BOM emails...", "info");
     const res = await apiFetch("/api/bom/scan", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -695,12 +748,17 @@ async function rescanBomMailbox() {
     const data = await res.json();
     if (!data.ok) throw new Error(data.error || "BOM mailbox scan failed");
     state.evaluation = data.evaluation;
+    if (data.bom_scan_info) state.bomScanInfo = data.bom_scan_info;
     renderAll();
     const s = data.scan || {};
-    toast(
-      `Checked ${s.scanned_messages || 0} BOM emails (${s.newly_recorded || 0} newly recorded).`,
-      "ok"
-    );
+    if (s.ok === false) {
+      toast(s.error || "Could not connect to Classic Outlook.", "err");
+    } else {
+      toast(
+        `Read ${s.scanned_messages || 0} BOM emails across ${(s.stores || []).join(", ") || "Outlook"} (${s.total_seen_lots || 0} total lots verified).`,
+        "ok"
+      );
+    }
   } catch (err) {
     toast(friendlyFetchError(err), "err");
   }
