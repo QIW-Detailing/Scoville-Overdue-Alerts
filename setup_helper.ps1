@@ -120,6 +120,32 @@ Write-Host "[1/4] Found Python: $pyExe" -ForegroundColor Green
 
 $dataDir = Join-Path $AppDir "data"
 if (-not (Test-Path $dataDir)) { New-Item -ItemType Directory -Path $dataDir | Out-Null }
+
+# Preserve saved Scoville login, directory & Auto-BOM settings if user extracted a new .zip into a separate folder!
+$newDbFile = Join-Path $dataDir "scoville_alerts.db"
+if (-not (Test-Path $newDbFile)) {
+    try {
+        $oldDbCandidates = New-Object System.Collections.Generic.List[string]
+        $wsCheck = New-Object -ComObject WScript.Shell
+        foreach ($lnkCheck in @(
+            (Join-Path ([Environment]::GetFolderPath("Desktop")) "Scoville Overdue Alerts.lnk"),
+            (Join-Path ([Environment]::GetFolderPath("Startup")) "Scoville Overdue Alerts Helper.lnk")
+        )) {
+            if (Test-Path $lnkCheck) {
+                $oldWd = $wsCheck.CreateShortcut($lnkCheck).WorkingDirectory
+                if ($oldWd -and ($oldWd -ne $AppDir)) {
+                    $candDb = Join-Path $oldWd "data\scoville_alerts.db"
+                    if (Test-Path $candDb) { $oldDbCandidates.Add($candDb) }
+                }
+            }
+        }
+        if ($oldDbCandidates.Count -gt 0) {
+            Copy-Item -Path $oldDbCandidates[0] -Destination $newDbFile -Force
+            Write-Host "      Migrated your saved Scoville login & settings from previous folder!" -ForegroundColor Green
+        }
+    } catch {}
+}
+
 [System.IO.File]::WriteAllText((Join-Path $dataDir "python_exe.txt"), $pyExe)
 
 Write-Host "[2/4] Installing required packages (Flask, requests)..." -ForegroundColor Cyan
