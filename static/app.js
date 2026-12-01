@@ -1,4 +1,4 @@
-const FRONTEND_APP_VERSION = 19;
+const FRONTEND_APP_VERSION = 20;
 const IS_GITHUB_PAGES =
   window.location.protocol === "https:" || window.location.hostname.endsWith("github.io");
 const IS_REMOTE_CLIENT =
@@ -395,8 +395,12 @@ function renderHeaderAndKPIs() {
   if (dueLblEl) dueLblEl.textContent = dueSoonTitle;
   const segDueBtn = document.getElementById("segBtnDueSoon");
   if (segDueBtn) segDueBtn.textContent = dueSoonTitle;
+  const activeCardLbl = document.querySelector("#kpiCardActive .kpi-label");
+  const segAllBtn = document.querySelector('.seg-btn[data-subview="all-table"]');
 
   if (isZero) {
+    if (activeCardLbl) activeCardLbl.textContent = "Scanned $0 Items";
+    if (segAllBtn) segAllBtn.textContent = "$0 Items w/ Scope Values";
     document.getElementById("kpiTotalItems").textContent = sum.zero_value_scanned || 0;
     document.getElementById("kpiOnHoldNote").textContent =
       `Scanned $0 items (${sum.zero_value_unreleased_count || 0} unreleased, ${sum.zero_value_released_count || 0} released caught)`;
@@ -409,9 +413,12 @@ function renderHeaderAndKPIs() {
     if (dueFootEl) dueFootEl.textContent = "Click to switch to schedule items";
   } else if (isBom) {
     const graceH = sum.bom_grace_hours || 2;
-    document.getElementById("kpiTotalItems").textContent = sum.missing_bom_scanned || 0;
+    const scannedCnt = sum.missing_bom_scanned || 0;
+    if (activeCardLbl) activeCardLbl.textContent = "Tekla-Linked Items";
+    if (segAllBtn) segAllBtn.textContent = `All Tekla-Linked Items (${scannedCnt})`;
+    document.getElementById("kpiTotalItems").textContent = scannedCnt;
     document.getElementById("kpiOnHoldNote").textContent =
-      `Tekla-linked from now onward (${sum.missing_bom_verified_count || 0} BOM sent, ${sum.missing_bom_within_grace_count || 0} <${graceH}h grace)`;
+      `Tekla-linked from now onward (${sum.missing_bom_verified_count || 0} BOM sent, ${sum.missing_bom_within_grace_count || 0} <${graceH}h grace) · Click to view`;
     document.getElementById("kpiOverdueItems").textContent = sum.overdue_items_count;
     document.getElementById("kpiOverdueMilestones").textContent =
       `Linked >${graceH}h ago w/o BOM email in Detailing Mailbox (separate from All)`;
@@ -420,6 +427,8 @@ function renderHeaderAndKPIs() {
     const dueFootEl = document.getElementById("kpiDueSoonFoot");
     if (dueFootEl) dueFootEl.textContent = "Click to switch to schedule items";
   } else {
+    if (activeCardLbl) activeCardLbl.textContent = "Active Unreleased Items";
+    if (segAllBtn) segAllBtn.textContent = "All Unreleased Detailing Items";
     document.getElementById("kpiTotalItems").textContent = sum.total_active_items;
     document.getElementById("kpiOnHoldNote").textContent =
       sum.on_hold_excluded > 0
@@ -546,7 +555,11 @@ function itemMatchesFilters(it, f, viewMode = "overdue") {
   if (f.milestone === "zero_value") {
     if (!it.is_zero_value_item) return false;
   } else if (f.milestone === "missing_bom") {
-    if (!it.is_missing_bom_item) return false;
+    if (viewMode === "all-table") {
+      if (!it.is_tekla_bom_tracked && !it.is_missing_bom_item) return false;
+    } else {
+      if (!it.is_missing_bom_item) return false;
+    }
   } else if (f.milestone) {
     const ms = it.milestones?.[f.milestone];
     if (viewMode === "due-soon-table") {
@@ -621,6 +634,7 @@ function renderPackets() {
         </p>
         <div class="inline-row" style="justify-content:center;">
           ${hasClientFilter ? `<button type="button" class="btn btn-primary" id="emptyBtnClearFilters">Clear Search &amp; Filters</button>` : ""}
+          ${state.selectedMilestone === "missing_bom" && (state.evaluation.summary?.missing_bom_scanned || 0) > 0 ? `<button type="button" class="btn btn-primary" id="emptyBtnViewAllBom">View All ${state.evaluation.summary.missing_bom_scanned} Tekla-Linked Items</button>` : ""}
           ${state.selectedMilestone === "missing_bom" && !state.staticMode ? `<button type="button" class="btn btn-outline" id="emptyBtnRescanBom">&#x21bb; Re-check Detailing Mailbox</button>` : ""}
           ${state.selectedMilestone ? `<button type="button" class="btn btn-outline" id="emptyBtnShowAll">Back to All Overdues</button>` : ""}
           ${!state.selectedMilestone ? `<button type="button" class="btn btn-outline" id="emptyBtnDueToday">Include Items Due Today</button>` : ""}
@@ -628,6 +642,9 @@ function renderPackets() {
         </div>
       </div>
     `;
+    document.getElementById("emptyBtnViewAllBom")?.addEventListener("click", () => {
+      setActiveSubview("all-table");
+    });
     document.getElementById("emptyBtnRescanBom")?.addEventListener("click", rescanBomMailbox);
     document.getElementById("emptyBtnClearFilters")?.addEventListener("click", () => {
       document.getElementById("filterSearch").value = "";
@@ -911,25 +928,51 @@ function renderItemsTable() {
       `<th>Job # &amp; Site</th>` +
       `<th>Category / Sub Category</th>` +
       `<th>DPM / PS</th>` +
-      `<th>Tekla Link Time &amp; Status</th>` +
+      `<th>Tekla Link Time &amp; BOM Status</th>` +
       `<th>Actions</th>`;
 
-    const filteredBom = (state.evaluation.items || []).filter((it) =>
+    const rawBomList =
+      state.activeSubview === "all-table"
+        ? state.evaluation.items || []
+        : state.evaluation.overdue_items || [];
+    const filteredBom = rawBomList.filter((it) =>
       itemMatchesFilters(it, f, state.activeSubview)
     );
     if (filteredBom.length === 0) {
-      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;padding:28px;color:#64748b;">No Tekla-linked items (&gt;2h) are missing a BOM email.</td></tr>`;
+      const scannedTotal = state.evaluation.summary?.missing_bom_scanned || 0;
+      const emptyMsg =
+        state.activeSubview === "all-table"
+          ? "No Tekla-linked items match your current filter."
+          : `No Tekla-linked items (&gt;2h) are missing a BOM email.${scannedTotal > 0 ? ` Click the <strong>Tekla-Linked Items (${scannedTotal})</strong> card above to see all ${scannedTotal} verified items.` : ""}`;
+      tbody.innerHTML = `<tr><td colspan="6" style="text-align:center;padding:28px;color:#64748b;">${emptyMsg}</td></tr>`;
       return;
     }
 
+    const graceHours = state.evaluation.summary?.bom_grace_hours || 2;
     tbody.innerHTML = filteredBom
       .map((it) => {
         const eUrl = it.edit_url;
+        const status = it.bom_status || (it.is_missing_bom_item ? "missing" : "sent");
+        let statusHtml = "";
+        if (status === "sent") {
+          const emailNote = it.bom_email_subject && !it.bom_email_subject.startsWith("Synced from")
+            ? `<div style="font-size:11.5px;color:#475569;margin-top:3px;" title="${esc(it.bom_email_subject)}">&#x2709; ${esc(it.bom_email_subject.length > 64 ? it.bom_email_subject.slice(0, 64) + "..." : it.bom_email_subject)}</div>`
+            : "";
+          statusHtml = `<div style="margin-top:3px;"><span class="badge badge-ok">&#x2713; BOM Sent</span></div>${emailNote}`;
+        } else if (status === "grace") {
+          statusHtml = `<div style="margin-top:3px;"><span class="badge badge-soon">&lt;${esc(graceHours)}h Grace (${esc(it.elapsed_display || "")})</span></div>`;
+        } else {
+          statusHtml = `<div style="margin-top:3px;"><span class="badge badge-bom">No BOM Email (${esc(it.elapsed_display || "")})</span></div>`;
+        }
+
+        const showMarkBtn = !state.staticMode && status !== "sent";
+        const lotBadgeCls = status === "sent" ? "badge-sched" : "badge-bom";
+
         return `
           <tr>
             <td>
               <a class="pkt-qkey" href="${esc(eUrl)}" target="_blank" rel="noopener">${esc(it.qkey)}</a>
-              <div style="margin-top:3px;"><span class="badge badge-bom">Lot #${esc(it.lot_number)}</span></div>
+              <div style="margin-top:3px;"><span class="badge ${lotBadgeCls}">Lot #${esc(it.lot_number)}</span></div>
             </td>
             <td>
               <strong>${esc(it.job_number)}</strong><br>
@@ -945,10 +988,10 @@ function renderItemsTable() {
             </td>
             <td>
               <div><strong>Linked:</strong> ${esc(it.linked_display || "—")}</div>
-              <div style="margin-top:3px;"><span class="badge badge-bom">No BOM Email (${esc(it.elapsed_display || "")})</span></div>
+              ${statusHtml}
             </td>
             <td style="white-space:nowrap;">
-              ${!state.staticMode ? `<button type="button" class="btn btn-xs btn-outline" data-tbl-mark-job="${esc(it.job_number)}" data-tbl-mark-lot="${esc(it.lot_number)}">&#x2713; Mark Sent</button> ` : ""}
+              ${showMarkBtn ? `<button type="button" class="btn btn-xs btn-outline" data-tbl-mark-job="${esc(it.job_number)}" data-tbl-mark-lot="${esc(it.lot_number)}">&#x2713; Mark Sent</button> ` : ""}
               <a class="btn btn-xs btn-primary" href="${esc(eUrl)}" target="_blank" rel="noopener">Scoville &nearr;</a>
             </td>
           </tr>

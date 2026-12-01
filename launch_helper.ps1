@@ -1,8 +1,8 @@
-param([switch]$NoBrowser, [string]$OpenUrl = "http://127.0.0.1:5055/?v=19")
+param([switch]$NoBrowser, [string]$OpenUrl = "http://127.0.0.1:5055/?v=20")
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 Set-Location $AppDir
 
-$ExpectedVersion = 19
+$ExpectedVersion = 20
 
 function Get-RunningVersion {
     try {

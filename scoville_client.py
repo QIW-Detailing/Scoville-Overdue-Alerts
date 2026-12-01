@@ -1094,7 +1094,12 @@ def evaluate_items_and_packets(
 
     # Evaluate Missing BOM items (> bom_grace_hours since Tekla link, not in bom_seen_keys, strictly >= bom_since_date)
     bom_since_cutoff = (settings.get("bom_since_date") or "2026-11-25T09:41:00").strip()
-    seen_bom_set = set(bom_seen_keys.keys() if isinstance(bom_seen_keys, dict) else (bom_seen_keys or []))
+    seen_bom_map: dict[str, dict] = (
+        bom_seen_keys
+        if isinstance(bom_seen_keys, dict)
+        else {str(k): {} for k in (bom_seen_keys or [])}
+    )
+    seen_bom_set = set(seen_bom_map.keys())
     now_dt = datetime.now()
     active_tekla_recent = [
         t
@@ -1107,31 +1112,66 @@ def evaluate_items_and_packets(
         )
     ]
     missing_bom_candidates: list[dict] = []
+    all_tekla_bom_records: list[dict] = []
     bom_within_grace_count = 0
     bom_verified_count = 0
 
     for t in active_tekla_recent:
         jl_key = normalize_job_lot_key(t.get("job_number", ""), t.get("lot_number", ""))
-        if jl_key in seen_bom_set:
-            bom_verified_count += 1
-            continue
         linked_iso = t.get("linked_at") or ""
         try:
             linked_dt = datetime.strptime(linked_iso[:19], "%Y-%m-%dT%H:%M:%S")
         except ValueError:
             linked_dt = now_dt
         elapsed_h = max(0.0, (now_dt - linked_dt).total_seconds() / 3600.0)
-        if elapsed_h >= bom_grace_hours:
-            missing_bom_candidates.append(
+        elapsed_disp = _format_elapsed_hours(elapsed_h)
+
+        if jl_key in seen_bom_set:
+            bom_verified_count += 1
+            b_meta = seen_bom_map.get(jl_key) or {}
+            all_tekla_bom_records.append(
                 {
                     **t,
                     "job_lot_key": jl_key,
                     "elapsed_hours": round(elapsed_h, 1),
-                    "elapsed_display": _format_elapsed_hours(elapsed_h),
+                    "elapsed_display": elapsed_disp,
+                    "bom_status": "sent",
+                    "bom_email_subject": b_meta.get("subject") or "",
+                    "bom_email_sender": b_meta.get("sender") or "",
+                    "bom_email_received_at": b_meta.get("received_at") or "",
+                    "is_tekla_bom_tracked": True,
+                    "is_missing_bom_item": False,
+                    "is_overdue": False,
                 }
             )
+            continue
+
+        if elapsed_h >= bom_grace_hours:
+            cand = {
+                **t,
+                "job_lot_key": jl_key,
+                "elapsed_hours": round(elapsed_h, 1),
+                "elapsed_display": elapsed_disp,
+                "bom_status": "missing",
+                "is_tekla_bom_tracked": True,
+                "is_missing_bom_item": True,
+            }
+            missing_bom_candidates.append(cand)
+            all_tekla_bom_records.append(cand)
         else:
             bom_within_grace_count += 1
+            all_tekla_bom_records.append(
+                {
+                    **t,
+                    "job_lot_key": jl_key,
+                    "elapsed_hours": round(elapsed_h, 1),
+                    "elapsed_display": elapsed_disp,
+                    "bom_status": "grace",
+                    "is_tekla_bom_tracked": True,
+                    "is_missing_bom_item": False,
+                    "is_overdue": False,
+                }
+            )
 
     due_soon_days = max(1, min(365, int(due_soon_days or 7)))
 
@@ -1460,6 +1500,33 @@ def evaluate_items_and_packets(
                     }
                 )
 
+        bom_By_qkey = {x["qkey"]: x for x in bom_enriched_items}
+        status_order = {"missing": 0, "grace": 1, "sent": 2}
+        all_bom_table_items: list[dict] = []
+        for rec in sorted(
+            all_tekla_bom_records,
+            key=lambda x: (
+                status_order.get(x.get("bom_status", "sent"), 2),
+                x.get("elapsed_hours", 0.0) if x.get("bom_status") == "sent" else -x.get("elapsed_hours", 0.0),
+                int(x["qkey"]),
+            ),
+        ):
+            if rec["qkey"] in bom_By_qkey:
+                all_bom_table_items.append(bom_By_qkey[rec["qkey"]])
+            else:
+                dpm_email, dpm_active = resolve_person(rec["dpm"])
+                all_bom_table_items.append(
+                    {
+                        **rec,
+                        "is_tekla_bom_tracked": True,
+                        "overdue_milestones": [],
+                        "relevant_milestones": [],
+                        "notify_recipients": [
+                            {"role": "DPM", "name": rec["dpm"], "email": dpm_email, "active": dpm_active}
+                        ],
+                    }
+                )
+
         return {
             "as_of_date": ref_date.isoformat(),
             "as_of_display": ref_date.strftime("%m/%d/%Y"),
@@ -1492,7 +1559,7 @@ def evaluate_items_and_packets(
                 "due_soon_milestones_total": 0,
                 "due_soon_3d_count": 0,
             },
-            "items": bom_enriched_items,
+            "items": all_bom_table_items,
             "overdue_items": bom_enriched_items,
             "due_soon_items": [],
             "packets": packets,

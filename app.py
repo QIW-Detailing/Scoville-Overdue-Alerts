@@ -110,7 +110,7 @@ def _handle_cors_preflight():
     return None
 
 
-APP_VERSION = 19
+APP_VERSION = 20
 
 
 def _sync_shared_bom_keys_from_snapshot() -> int:
@@ -229,7 +229,7 @@ def _build_current_evaluation(
     zero_items = cache_payload.get("zero_value_items")
     zero_scanned = int(cache_payload.get("zero_value_scanned") or 0)
     tekla_recent = cache_payload.get("tekla_recent_items") or []
-    bom_seen_keys = set(db.get_bom_seen_map().keys())
+    bom_seen_map = db.get_bom_seen_map()
     sync_error = None
 
     # On a fresh colleague PC install (before their first sync), warm-seed cache from bundled snapshot.json
@@ -244,7 +244,9 @@ def _build_current_evaluation(
                     zero_items = snap_data.get("zero_value_items") or []
                     zero_scanned = int(snap_data.get("zero_value_scanned") or 0)
                     tekla_recent = snap_data.get("tekla_recent_items") or []
-                    bom_seen_keys.update(snap_data.get("bom_seen_keys") or [])
+                    for sk in snap_data.get("bom_seen_keys") or []:
+                        if sk not in bom_seen_map:
+                            bom_seen_map[sk] = {"source": "snapshot"}
                     synced_at = snap_data.get("synced_at")
             except Exception:
                 pass
@@ -261,7 +263,7 @@ def _build_current_evaluation(
             zero_items = cache_payload.get("zero_value_items") or []
             zero_scanned = int(cache_payload.get("zero_value_scanned") or 0)
             tekla_recent = cache_payload.get("tekla_recent_items") or []
-            bom_seen_keys = set(db.get_bom_seen_map().keys())
+            bom_seen_map = db.get_bom_seen_map()
         except Exception as exc:
             sync_error = str(exc)
             directory = db.get_directory()
@@ -280,7 +282,7 @@ def _build_current_evaluation(
         zero_value_scanned=zero_scanned,
         due_soon_days=due_soon_days,
         tekla_recent_items=tekla_recent,
-        bom_seen_keys=bom_seen_keys,
+        bom_seen_keys=bom_seen_map,
     )
     return synced_at, evaluation, directory, settings, sync_error
 

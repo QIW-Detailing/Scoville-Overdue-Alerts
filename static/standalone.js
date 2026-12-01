@@ -99,26 +99,54 @@
         : String(t.linked_date || "") >= bomSinceCutoff;
     });
     const missingBomCandidates = [];
+    const allTeklaBomRecords = [];
     let bomWithinGraceCount = 0;
     let bomVerifiedCount = 0;
 
     for (const t of activeTeklaRecent) {
       const jlKey = normalizeJobLotKey(t.job_number, t.lot_number);
-      if (bomSeenKeys.has(jlKey)) {
-        bomVerifiedCount++;
-        continue;
-      }
       const lDt = t.linked_at ? new Date(t.linked_at) : now;
       const elapsedH = Math.max(0, (now.getTime() - lDt.getTime()) / 3600000);
-      if (elapsedH >= bomGraceHours) {
-        missingBomCandidates.push({
+      const elapsedDisp = formatElapsedHours(elapsedH);
+
+      if (bomSeenKeys.has(jlKey)) {
+        bomVerifiedCount++;
+        allTeklaBomRecords.push({
           ...t,
           job_lot_key: jlKey,
           elapsed_hours: Math.round(elapsedH * 10) / 10,
-          elapsed_display: formatElapsedHours(elapsedH),
+          elapsed_display: elapsedDisp,
+          bom_status: "sent",
+          is_tekla_bom_tracked: true,
+          is_missing_bom_item: false,
+          is_overdue: false,
         });
+        continue;
+      }
+      if (elapsedH >= bomGraceHours) {
+        const cand = {
+          ...t,
+          job_lot_key: jlKey,
+          elapsed_hours: Math.round(elapsedH * 10) / 10,
+          elapsed_display: elapsedDisp,
+          bom_status: "missing",
+          is_tekla_bom_tracked: true,
+          is_missing_bom_item: true,
+        };
+        missingBomCandidates.push(cand);
+        allTeklaBomRecords.push(cand);
       } else {
         bomWithinGraceCount++;
+        allTeklaBomRecords.push({
+          ...t,
+          job_lot_key: jlKey,
+          elapsed_hours: Math.round(elapsedH * 10) / 10,
+          elapsed_display: elapsedDisp,
+          bom_status: "grace",
+          is_tekla_bom_tracked: true,
+          is_missing_bom_item: false,
+          is_overdue: false,
+        });
       }
     }
     const dueSoonDays = Math.max(1, Math.min(365, Number(params.due_soon_days) || 7));
@@ -431,6 +459,31 @@
           });
         });
 
+      const bomByQkey = {};
+      bomEnriched.forEach((x) => {
+        bomByQkey[x.qkey] = x;
+      });
+      const statusOrder = { missing: 0, grace: 1, sent: 2 };
+      const allBomTableItems = [...allTeklaBomRecords]
+        .sort((a, b) => {
+          const sa = statusOrder[a.bom_status || "sent"] ?? 2;
+          const sb = statusOrder[b.bom_status || "sent"] ?? 2;
+          if (sa !== sb) return sa - sb;
+          if (a.bom_status === "sent") return a.elapsed_hours - b.elapsed_hours || Number(a.qkey) - Number(b.qkey);
+          return b.elapsed_hours - a.elapsed_hours || Number(a.qkey) - Number(b.qkey);
+        })
+        .map((rec) => {
+          if (bomByQkey[rec.qkey]) return bomByQkey[rec.qkey];
+          const [dpmEmail, dpmActive] = resolvePerson(rec.dpm);
+          return {
+            ...rec,
+            is_tekla_bom_tracked: true,
+            overdue_milestones: [],
+            relevant_milestones: [],
+            notify_recipients: [{ role: "DPM", name: rec.dpm, email: dpmEmail, active: dpmActive }],
+          };
+        });
+
       return {
         as_of_date: refIso,
         as_of_display: refDisplay,
@@ -463,7 +516,7 @@
           due_soon_milestones_total: 0,
           due_soon_3d_count: 0,
         },
-        items: bomEnriched,
+        items: allBomTableItems,
         overdue_items: bomEnriched,
         due_soon_items: [],
         packets,
