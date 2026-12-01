@@ -109,7 +109,7 @@ def _handle_cors_preflight():
     return None
 
 
-APP_VERSION = 21
+APP_VERSION = 22
 
 
 @app.after_request

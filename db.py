@@ -132,6 +132,16 @@ def init_db() -> None:
                 recipient_email TEXT NOT NULL DEFAULT '',
                 alerted_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS tekla_release_times (
+                qkey TEXT PRIMARY KEY,
+                released_date TEXT NOT NULL,
+                released_at TEXT NOT NULL,
+                released_display TEXT NOT NULL,
+                dpm TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
+                recorded_at TEXT NOT NULL
+            );
             """
         )
         # Populate missing default settings
@@ -156,6 +166,10 @@ def init_db() -> None:
             conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('_migrated_local_outlook', 'true')")
         # Strictly isolate BOM records to THIS PC's own local Outlook (purge any snapshot-sourced entries)
         conn.execute("DELETE FROM bom_seen WHERE source IN ('shared_snapshot', 'snapshot')")
+        mig_bom = conn.execute("SELECT value FROM settings WHERE key = '_migrated_strict_bom_v31'").fetchone()
+        if mig_bom is None:
+            conn.execute("DELETE FROM bom_seen WHERE source != 'manual'")
+            conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('_migrated_strict_bom_v31', 'true')")
         conn.commit()
 
 
@@ -558,5 +572,48 @@ def mark_bom_alerted(entries: list[dict]) -> None:
                     now,
                 ),
             )
+        conn.commit()
+
+
+def get_tekla_release_times() -> dict[str, dict]:
+    init_db()
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT qkey, released_date, released_at, released_display, dpm, category FROM tekla_release_times"
+        ).fetchall()
+        return {r["qkey"]: dict(r) for r in rows}
+
+
+def save_tekla_release_time(
+    qkey: str,
+    released_date: str,
+    released_at: str,
+    released_display: str,
+    dpm: str = "",
+    category: str = "",
+    overwrite: bool = False,
+) -> None:
+    if not qkey or not released_at:
+        return
+    init_db()
+    now = datetime.now().isoformat(timespec="seconds")
+    sql = (
+        """
+        INSERT OR REPLACE INTO tekla_release_times (
+            qkey, released_date, released_at, released_display, dpm, category, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """
+        if overwrite
+        else """
+        INSERT OR IGNORE INTO tekla_release_times (
+            qkey, released_date, released_at, released_display, dpm, category, recorded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """
+    )
+    with get_conn() as conn:
+        conn.execute(
+            sql,
+            (qkey, released_date, released_at, released_display, dpm or "", category or "", now),
+        )
         conn.commit()
 

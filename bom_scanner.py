@@ -199,18 +199,19 @@ function Test-IsBomMessage($m, [bool]$requireBomFilter) {
     $subj = [string]$m.Subject
     $toStr = [string]$m.To
     $ccStr = [string]$m.CC
-    $combined = "$toStr $ccStr $subj"
-    if ($combined -match '(?i)\bBOM\b|bom@qiworks|detailing@qiworks|Detailing Mailbox|Transmittal|Xmittal') {
+    $senderStr = [string]$m.SenderName
+    $hdrParties = "$toStr $ccStr $senderStr"
+
+    # Must actually involve BOM (BOM@qiworks.com) or Detailing Mailbox (detailing@qiworks.com) as To/CC/Sender!
+    # (Prevents internal detailing review or engineer emails with 'Transmittal #F202' in the subject from falsely counting as sent to BOM.)
+    if ($hdrParties -match '(?i)\bBOM\b|bom@qiworks|detailing@qiworks|Detailing Mailbox') {
         return $true
     }
-    # Check if Subject has both a 5-digit Job # and a Lot # (F### / M### / R### / Lot #)
-    if (($subj -match '\b\d{5}\b') -and ($subj -match '(?i)(\b[FMR]\d{1,4}\b|(?:lot|fab)\s*#?\s*[A-Z]{1,3}\d{1,4})')) {
-        return $true
-    }
-    # Only enumerate COM Recipients when subject looks like a job/lot/transmittal or message has attachments
+
+    # Also check Exchange SMTP address on Recipients in case a display name hid bom@qiworks.com / detailing@qiworks.com
     $attCnt = 0
     try { $attCnt = [int]$m.Attachments.Count } catch {}
-    if (($subj -match '\b\d{5}\b|(?i)lot|fab|[FMR]\d{1,4}') -or ($attCnt -gt 0)) {
+    if (($subj -match '\b\d{5}\b|(?i)transmittal|xmittal|lot|fab|[FMR]\d{1,4}') -or ($attCnt -gt 0)) {
         try {
             foreach ($r in $m.Recipients) {
                 $addr = [string]$r.Address

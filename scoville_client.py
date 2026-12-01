@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import re
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -9,6 +10,8 @@ from urllib.parse import urljoin
 
 import requests
 from requests.adapters import HTTPAdapter
+
+import db
 
 TRACKED_MILESTONES = [
     {"key": "fm", "label": "Field Measurements", "short": "Field Dims (FM)", "notify_ps": True},
@@ -324,6 +327,96 @@ def _parse_wip_datetime(raw_date: str, raw_time: str) -> tuple[str | None, str |
         disp = f"{dt_full.strftime('%m/%d/%Y')} {h12}:{dt_full.minute:02d} {ap_str}"
         return iso_d, dt_full.strftime("%Y-%m-%dT%H:%M:%S"), disp
     return iso_d, f"{iso_d}T08:00:00", d_obj.strftime("%m/%d/%Y")
+
+
+def _norm_match_text(s: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", (s or "").lower())
+
+
+def _parse_dpm_dashboard_recent(html_text: str) -> list[dict]:
+    """
+    Parses `/dpmdashboard` -> `Recently Released` blocks, e.g.:
+      <div>JPI - Torrington Wilmer</div>
+      <div>02 Stairs</div>
+      <div>Bldg 4 Type C Stair 1,2</div>
+      <div>S1 / F202 / $12,000.00</div>
+      <div><b>Akash</b> - Tue 12/1 @ 1:42 PM</div>
+      <br>
+    """
+    if not html_text or "Recently Released" not in html_text:
+        return []
+    after_hdr = html_text.split("Recently Released", 1)[1]
+    # Stop before Upcoming Releases or closing column
+    stop_m = re.search(r"Upcoming Releases|<!--\s*<div[^>]+upcomingReleases", after_hdr, flags=re.IGNORECASE)
+    section = after_hdr[: stop_m.start()] if stop_m else after_hdr[:5000]
+
+    today = date.today()
+    entries: list[dict] = []
+    for chunk in re.split(r"<br\s*/?>", section, flags=re.IGNORECASE):
+        raw_divs = re.findall(r"<div[^>]*>(.*?)</div>", chunk, flags=re.DOTALL | re.IGNORECASE)
+        lines = [
+            re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", d))).strip()
+            for d in raw_divs
+        ]
+        lines = [ln for ln in lines if ln]
+        if len(lines) < 5:
+            continue
+        job_site, category, sub_cat, seq_lot_val, who_when = (
+            lines[0],
+            lines[1],
+            lines[2],
+            lines[3],
+            lines[4],
+        )
+        sl_parts = [p.strip() for p in seq_lot_val.split("/")]
+        if len(sl_parts) < 2:
+            continue
+        seq_str = sl_parts[0].upper()
+        lot_str = sl_parts[1].upper().lstrip("#")
+        if not re.fullmatch(r"[A-Z]{1,3}\d{1,4}", lot_str):
+            continue
+
+        tm = re.match(
+            r"^(.+?)\s*-\s*(?:[A-Za-z]{3}\s+)?(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?\s*@\s*(\d{1,2}):(\d{2})\s*([AaPp][Mm])",
+            who_when,
+        )
+        if not tm:
+            continue
+        dpm_name = tm.group(1).strip()
+        mo, dy = int(tm.group(2)), int(tm.group(3))
+        yr_raw = tm.group(4)
+        if yr_raw:
+            yr = int(yr_raw) + 2000 if len(yr_raw) == 2 else int(yr_raw)
+        else:
+            yr = today.year - 1 if (mo == 12 and today.month == 1) else today.year
+        hr, mn = int(tm.group(5)), int(tm.group(6))
+        ampm = tm.group(7).lower()
+        if ampm == "pm" and hr < 12:
+            hr += 12
+        elif ampm == "am" and hr == 12:
+            hr = 0
+
+        try:
+            dt_obj = datetime(yr, mo, dy, hr, mn, 0)
+        except ValueError:
+            continue
+
+        h12 = dt_obj.hour % 12 or 12
+        ap_str = "AM" if dt_obj.hour < 12 else "PM"
+        entries.append(
+            {
+                "job_site": job_site,
+                "category": category,
+                "sub_category": sub_cat,
+                "sequence": seq_str,
+                "lot_number": lot_str,
+                "dpm": dpm_name,
+                "released_date": dt_obj.strftime("%Y-%m-%d"),
+                "released_at": dt_obj.strftime("%Y-%m-%dT%H:%M:%S"),
+                "released_display": f"{dt_obj.strftime('%m/%d/%Y')} {h12}:{dt_obj.minute:02d} {ap_str}",
+            }
+        )
+    return entries
 
 
 def parse_scoville_date(raw: str) -> str | None:
@@ -791,7 +884,26 @@ def fetch_scoville_data(
         except Exception:
             pass
 
-    # Scan /viewShopWIP (accessible to both admin and non-admin!) for Tekla-linked exclusion AND recent BOM tracking
+    # Scan /dpmdashboard ("Recently Released") + /viewShopWIP (accessible to both admin and non-admin!)
+    # Note: When an item is released in Tekla/Scoville BEFORE BOM processes the email, /viewShopWIP has
+    # `Received Date = ''` and `Time = 'NR'` ("Not Received"), while `/dpmdashboard` holds the exact release time!
+    dpm_recent_entries: list[dict] = []
+    try:
+        dpm_resp = session.get(f"{base}/dpmdashboard", allow_redirects=True, timeout=timeout)
+        if dpm_resp.ok and "/login" not in dpm_resp.url.lower():
+            dpm_recent_entries = _parse_dpm_dashboard_recent(dpm_resp.text)
+    except Exception:
+        pass
+
+    dpm_by_site_lot_seq: dict[tuple[str, str, str], dict] = {}
+    dpm_by_sub_lot_seq: dict[tuple[str, str, str], dict] = {}
+    for de in dpm_recent_entries:
+        lot_c = normalize_job_lot_key("00000", de["lot_number"]).split(":", 1)[1]
+        dpm_by_site_lot_seq[(_norm_match_text(de["job_site"]), lot_c, de["sequence"])] = de
+        dpm_by_sub_lot_seq[(_norm_match_text(de["sub_category"]), lot_c, de["sequence"])] = de
+
+    saved_rel_times = db.get_tekla_release_times()
+
     tekla_recent_by_qkey: dict[str, dict] = {}
     since_cutoff = (bom_since_date or "2026-11-25T09:41:00").strip()
     try:
@@ -820,29 +932,81 @@ def fetch_scoville_data(
                     items_by_qkey[wqk]["tekla_linked"] = True
 
                 fab_lot = cells[wfab_idx]["text"].strip()
+                if not fab_lot:
+                    continue
+
+                w_site = cells[wsite_idx]["text"].strip()
+                w_sub = cells[wsub_idx]["text"].strip()
+                w_seq = (cells[wseq_idx]["text"].strip() if wseq_idx < len(cells) else "").upper()
+                lot_canon = normalize_job_lot_key("00000", fab_lot).split(":", 1)[1]
+
+                dpm_match = dpm_by_site_lot_seq.get((_norm_match_text(w_site), lot_canon, w_seq)) or dpm_by_sub_lot_seq.get(
+                    (_norm_match_text(w_sub), lot_canon, w_seq)
+                )
+
                 raw_rdate = cells[wdate_idx]["text"].strip()
                 raw_rtime = cells[wtime_idx]["text"].strip() if wtime_idx < len(cells) else ""
+                is_not_received = (not raw_rdate) or (raw_rtime.upper() == "NR")
+
                 iso_d, iso_dt, disp_dt = _parse_wip_datetime(raw_rdate, raw_rtime)
+                extra_dpm = ""
+                extra_cat = ""
+
+                if dpm_match:
+                    extra_dpm = dpm_match.get("dpm") or ""
+                    extra_cat = dpm_match.get("category") or ""
+                    db.save_tekla_release_time(
+                        wqk,
+                        dpm_match["released_date"],
+                        dpm_match["released_at"],
+                        dpm_match["released_display"],
+                        dpm=extra_dpm,
+                        category=extra_cat,
+                        overwrite=True,
+                    )
+                    if is_not_received or not iso_dt:
+                        iso_d = dpm_match["released_date"]
+                        iso_dt = dpm_match["released_at"]
+                        disp_dt = dpm_match["released_display"]
+                elif is_not_received:
+                    if wqk in saved_rel_times:
+                        sr = saved_rel_times[wqk]
+                        iso_d = sr["released_date"]
+                        iso_dt = sr["released_at"]
+                        disp_dt = sr["released_display"]
+                        extra_dpm = sr.get("dpm") or ""
+                        extra_cat = sr.get("category") or ""
+                    else:
+                        now_seen = datetime.now()
+                        h12 = now_seen.hour % 12 or 12
+                        ap_s = "AM" if now_seen.hour < 12 else "PM"
+                        iso_d = now_seen.strftime("%Y-%m-%d")
+                        iso_dt = now_seen.strftime("%Y-%m-%dT%H:%M:%S")
+                        disp_dt = f"{now_seen.strftime('%m/%d/%Y')} {h12}:{now_seen.minute:02d} {ap_s}"
+                        db.save_tekla_release_time(wqk, iso_d, iso_dt, disp_dt, overwrite=False)
 
                 is_after_cutoff = (
                     bool(iso_dt and iso_dt >= since_cutoff)
                     if "T" in since_cutoff
                     else bool(iso_d and iso_d >= since_cutoff)
                 )
-                if is_after_cutoff and fab_lot:
+                if is_after_cutoff:
                     meta = admin_meta_by_qkey.get(wqk, {})
                     on_hold = bool(meta.get("on_hold") or wqk in on_hold_qkeys or "onhold" in row.get("tr_class", "").lower())
                     tekla_recent_by_qkey[wqk] = {
                         "qkey": wqk,
                         "job_number": cells[wj_idx]["text"].strip(),
-                        "job_site": cells[wsite_idx]["text"].strip(),
-                        "category": meta.get("category", ""),
-                        "sub_category": cells[wsub_idx]["text"].strip(),
-                        "sequence": cells[wseq_idx]["text"].strip() if wseq_idx < len(cells) else "",
+                        "job_site": w_site,
+                        "category": meta.get("category") or extra_cat,
+                        "sub_category": w_sub,
+                        "sequence": w_seq,
                         "lot_number": fab_lot.upper(),
-                        "dpm": meta.get("dpm") or "Unassigned",
+                        "dpm": (meta.get("dpm") if meta.get("dpm") and meta.get("dpm") != "Unassigned" else None)
+                        or extra_dpm
+                        or "Unassigned",
                         "ps": meta.get("ps") or "Unassigned",
                         "on_hold": on_hold,
+                        "not_received_in_wip": is_not_received,
                         "linked_date": iso_d,
                         "linked_at": iso_dt,
                         "linked_display": disp_dt,

@@ -1,6 +1,6 @@
 @echo off
 echo ========================================================
-echo   Scoville Overdue Alerts - Automatic PC Updater (v3.0)
+echo   Scoville Overdue Alerts - Automatic PC Updater (v3.1)
 echo ========================================================
 echo.
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$raw = [System.IO.File]::ReadAllText('%~f0'); $m = '#__' + 'POWERSHELL_PAYLOAD__#'; $ps = ($raw -split $m, 2)[1]; Invoke-Expression $ps"
@@ -63,7 +63,7 @@ if (-not (Test-Path $targetDir)) {
 }
 
 Write-Host "Target folder: $targetDir" -ForegroundColor Cyan
-Write-Host "Downloading latest v3.0 update from GitHub..." -ForegroundColor Cyan
+Write-Host "Downloading latest v3.1 update from GitHub..." -ForegroundColor Cyan
 
 $tmpZip = Join-Path $env:TEMP 'scoville_update.zip'
 $tmpExtract = Join-Path $env:TEMP 'scoville_update_extract'
